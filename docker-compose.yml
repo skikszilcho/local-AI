@@ -1,0 +1,77 @@
+services:
+
+  llama-server:
+    image: ghcr.io/ggml-org/llama.cpp:server
+    container_name: llama-server
+    restart: unless-stopped
+
+    volumes:
+      - ./models/llm:/models
+
+    command:
+      - "-m"
+      - "/models/current.gguf"
+      - "--alias"
+      - "${LLAMA_ALIAS}"
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "8080"
+
+    ports:
+      - "8080:8080"
+
+
+  embedding-server:
+    image: ghcr.io/ggml-org/llama.cpp:server
+    container_name: embedding-server
+    restart: unless-stopped
+
+    volumes:
+      - ./models/embedding:/models
+
+    command:
+      - "-m"
+      - "/models/Qwen3-Embedding-0.6B-Q8_0.gguf"
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "8081"
+      - "--embedding"
+
+    ports:
+      - "8081:8081"
+
+
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: qdrant
+    restart: unless-stopped
+
+    volumes:
+      - ./data/qdrant/storage:/qdrant/storage
+
+    ports:
+      - "6333:6333"
+      - "6334:6334"
+
+
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:main
+    environment:
+      - OPENAI_API_BASE_URL=http://llama-server:8080/v1
+      - VECTOR_DB=qdrant
+      - QDRANT_URI=http://qdrant:6333
+    container_name: open-webui
+    restart: unless-stopped
+
+    ports:
+      - "3000:8080"
+
+    volumes:
+      - ./data/open-webui:/app/backend/data
+
+    depends_on:
+      - llama-server
+      - embedding-server
+      - qdrant
