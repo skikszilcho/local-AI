@@ -1,0 +1,58 @@
+# monitoring/prometheus.yml
+# Prometheus scrape configuration for the local AI companion stack.
+#
+# This file is ready to mount into the Prometheus container defined
+# as a commented stub in docker-compose.yml.  Uncomment the prometheus
+# service in docker-compose.yml and the configuration will be applied
+# automatically.
+#
+# Activate with:
+#   docker compose --profile monitoring up -d
+#
+# Access Prometheus UI at: http://localhost:9090
+# Access Grafana dashboards at: http://localhost:3001
+
+global:
+  scrape_interval:     15s   # How often Prometheus polls each target.
+  evaluation_interval: 15s   # How often rules are evaluated.
+  scrape_timeout:      10s
+
+# ---------------------------------------------------------------------------
+# Scrape targets
+# ---------------------------------------------------------------------------
+# NOTE: llama.cpp exposes /metrics only when compiled with Prometheus support
+#       (cmake flag: -DLLAMA_SERVER_METRICS=ON).  If the endpoint returns 404,
+#       add custom metrics middleware in Phase 2.
+# ---------------------------------------------------------------------------
+
+scrape_configs:
+
+  # LLM inference server
+  - job_name: llama-server
+    static_configs:
+      - targets: ["llama-server:8080"]
+    metrics_path: /metrics
+
+  # Embedding server
+  - job_name: embedding-server
+    static_configs:
+      - targets: ["embedding-server:8081"]
+    metrics_path: /metrics
+
+  # MCP / RAG pipeline server
+  - job_name: mcp-server
+    static_configs:
+      - targets: ["mcp-server:8082"]
+    metrics_path: /metrics
+
+  # Qdrant vector database
+  # Qdrant exposes Prometheus metrics at /metrics natively.
+  - job_name: qdrant
+    static_configs:
+      - targets: ["qdrant:6333"]
+    metrics_path: /metrics
+
+  # Prometheus self-monitoring
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
