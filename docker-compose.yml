@@ -1,5 +1,9 @@
 services:
 
+  # =========================================================================
+  # PHASE 1 SERVICES
+  # =========================================================================
+
   llama-server:
     image: ghcr.io/ggml-org/llama.cpp:server
     container_name: llama-server
@@ -17,6 +21,14 @@ services:
       - "0.0.0.0"
       - "--port"
       - "8080"
+      - "--threads"
+      - "8"   # set to physical core count (not hyperthreads)
+      - "--ctx-size"
+      - "6487"   # 2048 is faster; 4096 gives more context
+      - "--batch-size"
+      - "512"
+      - "--n-predict"
+      - "-1"    # no generation limit
 
     ports:
       - "8080:8080"
@@ -42,6 +54,13 @@ services:
     ports:
       - "8081:8081"
 
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8081/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
 
   qdrant:
     image: qdrant/qdrant:latest
@@ -55,15 +74,29 @@ services:
       - "6333:6333"
       - "6334:6334"
 
+    environment:
+      QDRANT__SERVICE__HTTP_PORT: 6333
+      QDRANT__SERVICE__GRPC_PORT: 6334
+      # Uncomment to require an API key (recommended for production):
+      # QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY}
+
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/localhost/6333 && echo -e \"GET /healthz HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n\" >&3 && head -1 <&3 | grep -q 200'"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
 
   open-webui:
     image: ghcr.io/open-webui/open-webui:main
+    container_name: open-webui
+    restart: unless-stopped
+
     environment:
       - OPENAI_API_BASE_URL=http://llama-server:8080/v1
       - VECTOR_DB=qdrant
       - QDRANT_URI=http://qdrant:6333
-    container_name: open-webui
-    restart: unless-stopped
 
     ports:
       - "3000:8080"
@@ -75,3 +108,199 @@ services:
       - llama-server
       - embedding-server
       - qdrant
+
+
+  # =========================================================================
+  # MCP SERVER — RAG tools for Open WebUI
+  # Connect in Open WebUI: Admin → Settings → Tools → http://localhost:8082
+  # =========================================================================
+
+  mcp-server:
+    build: .
+    container_name: mcp-server
+    restart: unless-stopped
+
+    environment:
+      - QDRANT_URL=http://qdrant:6333
+      - EMBEDDING_URL=http://embedding-server:8081
+      - EMBEDDING_MODEL_NAME=Qwen3-Embedding-0.6B-Q8_0
+      - EMBEDDING_DIM=1024
+      - MCP_AUTH_MODE=none          # change to "bearer" after testing
+      - MCP_API_KEY=                # set a real value when enabling bearer auth
+      - MCP_HOST=0.0.0.0
+      - MCP_PORT=8082
+
+    ports:
+      - "8082:8082"
+
+    volumes:
+      - ./data:/app/data
+
+    depends_on:
+      qdrant:
+        condition: service_healthy
+      embedding-server:
+        condition: service_healthy
+
+
+  # =========================================================================
+  # WATCHER — auto-ingest files dropped in data/inbox/
+  # Start with: docker compose --profile watcher up -d
+  # =========================================================================
+
+  watcher:
+    build: .
+    container_name: watcher
+    restart: unless-stopped
+    profiles: [watcher]
+
+    command: ["python", "-m", "src.watcher"]
+
+    environment:
+      - QDRANT_URL=http://qdrant:6333
+      - EMBEDDING_URL=http://embedding-server:8081
+      - EMBEDDING_MODEL_NAME=Qwen3-Embedding-0.6B-Q8_0
+      - EMBEDDING_DIM=1024
+      - INBOX_DIR=/app/data/inbox
+      - PROCESSED_DIR=/app/data/processed
+      - UNPROCESSED_DIR=/app/data/unprocessed
+
+    volumes:
+      - ./data/inbox:/app/data/inbox
+      - ./data/processed:/app/data/processed
+      - ./data/unprocessed:/app/data/unprocessed
+
+    depends_on:
+      qdrant:
+        condition: service_healthy
+      embedding-server:
+        condition: service_healthy
+
+
+  # =========================================================================
+  # PHASE 2 SERVICE STUBS — uncomment to activate
+  # =========================================================================
+
+  # ---------------------------------------------------------------------------
+  # Mem0 — persistent episodic memory layer
+  # Purpose : stores conversation turns and extracted facts across sessions
+  # Activate: uncomment + set profiles: [memory] or add to default services
+  # Port    : 8083
+  # Docs    : docs/phase2-notes.md § Mem0
+  # ---------------------------------------------------------------------------
+  # mem0:
+  #   image: mem0ai/mem0:latest
+  #   container_name: mem0
+  #   restart: unless-stopped
+  #   profiles: [memory]
+  #   ports:
+  #     - "8083:8000"
+  #   environment:
+  #     - OPENAI_API_KEY=${OPENAI_API_KEY:-not-needed-for-local}
+  #     - MEM0_API_KEY=${MEM0_API_KEY:-}
+  #   volumes:
+  #     - ./data/mem0:/app/data
+  #   # Phase 2: wire MEMORY_URL=http://mem0:8083 into mcp-server + agents
+
+  # ---------------------------------------------------------------------------
+  # Prometheus — metrics collection
+  # Purpose : scrapes /metrics from all services every 15 s
+  # Activate: uncomment + add profiles: [monitoring] or to default services
+  # Port    : 9090
+  # Config  : ./monitoring/prometheus.yml
+  # Docs    : docs/phase2-notes.md § Prometheus
+  # ---------------------------------------------------------------------------
+  # prometheus:
+  #   image: prom/prometheus:latest
+  #   container_name: prometheus
+  #   restart: unless-stopped
+  #   profiles: [monitoring]
+  #   ports:
+  #     - "9090:9090"
+  #   volumes:
+  #     - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+  #     - ./data/prometheus:/prometheus
+  #   command:
+  #     - "--config.file=/etc/prometheus/prometheus.yml"
+  #     - "--storage.tsdb.path=/prometheus"
+  #     - "--web.enable-lifecycle"
+
+  # ---------------------------------------------------------------------------
+  # Grafana — operational dashboards
+  # Purpose : visualises Prometheus metrics (latency, TPS, collection sizes …)
+  # Activate: uncomment + pair with prometheus service above
+  # Port    : 3001   (avoids conflict with open-webui on 3000)
+  # Docs    : docs/phase2-notes.md § Grafana
+  # ---------------------------------------------------------------------------
+  # grafana:
+  #   image: grafana/grafana:latest
+  #   container_name: grafana
+  #   restart: unless-stopped
+  #   profiles: [monitoring]
+  #   ports:
+  #     - "3001:3000"
+  #   environment:
+  #     - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:-admin}
+  #     - GF_USERS_ALLOW_SIGN_UP=false
+  #   volumes:
+  #     - ./data/grafana:/var/lib/grafana
+  #     # Pre-provision dashboards by mounting JSON files here:
+  #     # - ./monitoring/grafana/dashboards:/etc/grafana/provisioning/dashboards:ro
+  #   depends_on:
+  #     - prometheus
+
+  # ---------------------------------------------------------------------------
+  # Graphify — knowledge graph layer (entity relationships)
+  # Purpose : stores entities + relationships extracted from ingested documents
+  #           enabling structural "how are A and B related?" queries
+  # Activate: uncomment + add profiles: [graph] or to default services
+  # Port    : 7474 (HTTP)  7687 (Bolt)
+  # Docs    : docs/phase2-notes.md § Graphify
+  # ---------------------------------------------------------------------------
+  # graphify:
+  #   # Using Neo4j as the backing store; swap for Memgraph if preferred.
+  #   image: neo4j:5-community
+  #   container_name: graphify
+  #   restart: unless-stopped
+  #   profiles: [graph]
+  #   ports:
+  #     - "7474:7474"   # Neo4j Browser UI
+  #     - "7687:7687"   # Bolt protocol (Python driver)
+  #   environment:
+  #     - NEO4J_AUTH=${NEO4J_AUTH:-neo4j/localagent}
+  #     - NEO4J_PLUGINS=["apoc"]
+  #   volumes:
+  #     - ./data/graphify:/data
+  #   # Phase 2: wire GRAPHIFY_URI=bolt://graphify:7687 into mcp-server + agents
+
+  # ---------------------------------------------------------------------------
+  # Obsidian Sync — live vault ingestion
+  # Purpose : watches your Obsidian vault directory and auto-ingests updated
+  #           notes into the 'notes' Qdrant collection (read-only mount)
+  # Activate: set OBSIDIAN_VAULT_DIR in .env, then uncomment
+  # Docs    : docs/phase2-notes.md § Obsidian
+  # ---------------------------------------------------------------------------
+  # obsidian-sync:
+  #   build: .
+  #   container_name: obsidian-sync
+  #   restart: unless-stopped
+  #   profiles: [obsidian]
+  #   command: ["python", "-m", "src.watcher"]
+  #   environment:
+  #     - QDRANT_URL=http://qdrant:6333
+  #     - EMBEDDING_URL=http://embedding-server:8081
+  #     - EMBEDDING_MODEL_NAME=Qwen3-Embedding-0.6B-Q8_0
+  #     - EMBEDDING_DIM=1024
+  #     - INBOX_DIR=/app/data/obsidian/vault
+  #     - PROCESSED_DIR=/app/data/obsidian/processed
+  #     - UNPROCESSED_DIR=/app/data/obsidian/unprocessed
+  #   volumes:
+  #     # Mount your Obsidian vault read-only; processed/unprocessed are local.
+  #     - ${OBSIDIAN_VAULT_DIR:-./data/obsidian/vault}:/app/data/obsidian/vault:ro
+  #     - ./data/obsidian/processed:/app/data/obsidian/processed
+  #     - ./data/obsidian/unprocessed:/app/data/obsidian/unprocessed
+  #   depends_on:
+  #     qdrant:
+  #       condition: service_healthy
+  #     embedding-server:
+  #       condition: service_healthy
